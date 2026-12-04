@@ -1,0 +1,94 @@
+package config
+
+import (
+	"errors"
+	"flag"
+	"testing"
+	"time"
+)
+
+func noEnv(string) (string, bool) { return "", false }
+
+func TestLoadDefaults(t *testing.T) {
+	cfg, err := load(nil, noEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Config{
+		Environment: "development",
+		DNS:         DNSConfig{Host: "127.0.0.1", Port: 1053, Upstream: "1.1.1.1:53", Timeout: 5 * time.Second},
+	}
+	if cfg != want {
+		t.Fatalf("got %+v, want %+v", cfg, want)
+	}
+}
+
+func TestLoadPrecedence(t *testing.T) {
+	env := map[string]string{
+		"NETSCOPE_ENV":          "production",
+		"NETSCOPE_DNS_HOST":     "::1",
+		"NETSCOPE_DNS_PORT":     "2053",
+		"NETSCOPE_DNS_UPSTREAM": "9.9.9.9:53",
+		"NETSCOPE_DNS_TIMEOUT":  "8s",
+	}
+	lookup := func(key string) (string, bool) { value, ok := env[key]; return value, ok }
+	cfg, err := load([]string{"--dns-port=5353"}, lookup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Config{Environment: "production", DNS: DNSConfig{Host: "::1", Port: 5353, Upstream: "9.9.9.9:53", Timeout: 8 * time.Second}}
+	if cfg != want {
+		t.Fatalf("got %+v, want %+v", cfg, want)
+	}
+}
+
+func TestLoadInvalid(t *testing.T) {
+	for _, arg := range []string{
+		"--dns-port=0", "--dns-port=65536", "--dns-port=abc",
+		"--dns-host=0.0.0.0", "--dns-host=192.168.1.1", "--dns-host=invalid",
+		"--dns-upstream=invalid", "--dns-upstream=127.0.0.1:1053", "--dns-upstream=0.0.0.0:53", "--dns-upstream=224.0.0.1:53", "--dns-upstream=1.1.1.1:0",
+		"--dns-timeout=0s", "--dns-timeout=-1s", "--dns-timeout=31s", "--dns-timeout=abc",
+		"--env=", "unexpected", "--unknown",
+	} {
+		t.Run(arg, func(t *testing.T) {
+			if _, err := load([]string{arg}, noEnv); err == nil {
+				t.Fatal("expected configuration error")
+			}
+		})
+	}
+}
+
+func TestLoadInvalidEnvOverride(t *testing.T) {
+	lookup := func(key string) (string, bool) {
+		if key == "NETSCOPE_DNS_PORT" {
+			return "invalid", true
+		}
+		return "", false
+	}
+	if _, err := load(nil, lookup); err == nil {
+		t.Fatal("expected invalid environment error")
+	}
+	cfg, err := load([]string{"--dns-port=2053"}, lookup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DNS.Port != 2053 {
+		t.Fatalf("unexpected port: %d", cfg.DNS.Port)
+	}
+}
+
+func TestAddressIPv6(t *testing.T) {
+	cfg, err := load([]string{"--dns-host=::1"}, noEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.DNS.Address(); got != "[::1]:1053" {
+		t.Fatalf("unexpected address: %s", got)
+	}
+}
+
+func TestLoadHelp(t *testing.T) {
+	if _, err := load([]string{"--help"}, noEnv); !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("expected flag.ErrHelp, got %v", err)
+	}
+}

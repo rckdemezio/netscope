@@ -179,7 +179,7 @@ func forwardQuery(
 ) (*dns.Msg, string, error) {
 	ctx, cancel := context.WithTimeout(
 		context.Background(),
-		queryTimeout,
+		timeout,
 	)
 	defer cancel()
 
@@ -198,7 +198,7 @@ func forwardQuery(
 		transport = "tcp"
 	}
 
-	response, err := exchange(ctx, query, upstream, transport)
+	response, err := exchange(ctx, query, upstream, transport, timeout)
 	if err != nil {
 		return nil, transport, err
 	}
@@ -211,7 +211,7 @@ func forwardQuery(
 
 		transport = "tcp"
 
-		response, err = exchange(ctx, query, upstream, transport)
+		response, err = exchange(ctx, query, upstream, transport, timeout)
 		if err != nil {
 			return nil, transport, err
 		}
@@ -220,10 +220,10 @@ func forwardQuery(
 	return response, transport, nil
 }
 
-func exchange(ctx context.Context, query *dns.Msg, upstream, transport string) (*dns.Msg, error) {
+func exchange(ctx context.Context, query *dns.Msg, upstream, transport string, timeout time.Duration) (*dns.Msg, error) {
 	client := &dns.Client{
 		Net:     transport,
-		Timeout: queryTimeout,
+		Timeout: timeout,
 		UDPSize: maxUDPSize,
 	}
 
