@@ -9,13 +9,17 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/rckdemezio/netscope/internal/dnsevent"
 )
 
 const maxUDPSize = 1232
 
-func ListenAndServe(ctx context.Context, address, upstream string, timeout time.Duration) error {
+func ListenAndServe(ctx context.Context, address, upstream string, timeout time.Duration, recorder dnsevent.Recorder) error {
+	if recorder == nil {
+		return fmt.Errorf("DNS event recorder is required")
+	}
 	handler := dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
-		handleQuery(w, r, upstream, timeout)
+		handleQuery(w, r, upstream, timeout, recorder)
 	})
 	udpServer := &dns.Server{
 		Addr:    address,
@@ -102,89 +106,95 @@ func handleQuery(
 	request *dns.Msg,
 	upstream string,
 	timeout time.Duration,
+	recorder dnsevent.Recorder,
 ) {
 	startedAt := time.Now()
+	clientIP, _, err := net.SplitHostPort(w.RemoteAddr().String())
+	if err != nil {
+		clientIP = w.RemoteAddr().String()
+	}
+
+	event := dnsevent.Event{
+		StartedAt:     startedAt.UTC(),
+		ClientIP:      clientIP,
+		Protocol:      w.RemoteAddr().Network(),
+		QuestionCount: len(request.Question),
+		Opcode:        request.Opcode,
+	}
+	defer func() {
+		event.DurationMS = float64(time.Since(startedAt)) / float64(time.Millisecond)
+		recorder.Record(event)
+	}()
 
 	if len(request.Question) != 1 {
-		slog.Warn("Malformed DNS query", "component", "dnsserver", "question_count", len(request.Question))
-		writeError(w, request, dns.RcodeFormatError)
+		event.Outcome = dnsevent.Malformed
+		sendResponse(w, errorResponse(request, dns.RcodeFormatError), &event)
 		return
 	}
 
 	question := request.Question[0]
+	event.Domain = question.Name
+	event.QueryTypeCode = question.Qtype
+	event.QueryClass = question.Qclass
+	event.QueryType = dns.TypeToString[question.Qtype]
+	if event.QueryType == "" {
+		event.QueryType = fmt.Sprintf("TYPE%d", question.Qtype)
+	}
 
 	if request.Opcode != dns.OpcodeQuery ||
 		question.Qtype == dns.TypeAXFR ||
 		question.Qtype == dns.TypeIXFR ||
 		request.IsTsig() != nil {
-		slog.Warn("Unsupported DNS query", "component", "dnsserver", "opcode", request.Opcode, "query_type_code", question.Qtype)
-		writeError(w, request, dns.RcodeRefused)
+		event.Outcome = dnsevent.Refused
+		sendResponse(w, errorResponse(request, dns.RcodeRefused), &event)
 		return
 	}
 
-	protocol := w.RemoteAddr().Network()
-	clientIP, _, err := net.SplitHostPort(w.RemoteAddr().String())
+	event.Upstream = upstream
+	response, transport, err := forwardQuery(request, upstream, event.Protocol, timeout)
+	event.UpstreamProtocol = transport
 	if err != nil {
-		clientIP = w.RemoteAddr().String()
-	}
-	logger := slog.With(
-		"component", "dnsserver",
-		"client_ip", clientIP,
-		"domain", question.Name,
-		"query_type", dns.TypeToString[question.Qtype],
-		"query_type_code", question.Qtype,
-		"protocol", protocol,
-		"upstream", upstream,
-	)
-
-	response, transport, err := forwardQuery(
-		request,
-		upstream,
-		protocol,
-		timeout,
-	)
-
-	if err != nil {
-		logger.Warn("DNS forwarding failed",
-			"error", err,
-			"rcode", "SERVFAIL",
-			"upstream_protocol", transport,
-			"duration_ms", float64(time.Since(startedAt))/float64(time.Millisecond),
-		)
-
-		writeError(w, request, dns.RcodeServerFailure)
+		event.Outcome = dnsevent.ForwardFailed
+		event.ForwardError = err.Error()
+		sendResponse(w, errorResponse(request, dns.RcodeServerFailure), &event)
 		return
 	}
 
 	response.Id = request.Id
 
-	if strings.HasPrefix(protocol, "udp") {
+	if strings.HasPrefix(event.Protocol, "udp") {
 		size := dns.MinMsgSize
-
 		if edns := request.IsEdns0(); edns != nil {
-			size = max(
-				dns.MinMsgSize,
-				min(int(edns.UDPSize()), maxUDPSize),
-			)
+			size = max(dns.MinMsgSize, min(int(edns.UDPSize()), maxUDPSize))
 		}
-
 		response.Truncate(size)
 	} else {
 		response.Compress = true
 	}
 
+	event.Outcome = dnsevent.Processed
+	sendResponse(w, response, &event)
+}
+
+func errorResponse(request *dns.Msg, code int) *dns.Msg {
+	response := new(dns.Msg)
+	response.SetRcode(request, code)
+	return response
+}
+
+func sendResponse(w dns.ResponseWriter, response *dns.Msg, event *dnsevent.Event) {
+	event.RCodeCode = response.Rcode
+	event.RCode = dns.RcodeToString[response.Rcode]
+	if event.RCode == "" {
+		event.RCode = fmt.Sprintf("RCODE%d", response.Rcode)
+	}
+	event.Truncated = response.Truncated
+
 	if err := w.WriteMsg(response); err != nil {
-		logger.Error("Failed to write DNS response", "error", err)
+		event.WriteError = err.Error()
 		return
 	}
-
-	logger.Info("DNS query processed",
-		"upstream_protocol", transport,
-		"rcode", dns.RcodeToString[response.Rcode],
-		"rcode_code", response.Rcode,
-		"duration_ms", float64(time.Since(startedAt))/float64(time.Millisecond),
-		"truncated", response.Truncated,
-	)
+	event.ResponseSent = true
 }
 
 func forwardQuery(
@@ -266,17 +276,4 @@ func exchange(ctx context.Context, query *dns.Msg, upstream, transport string, t
 	}
 
 	return response, nil
-}
-
-func writeError(w dns.ResponseWriter, request *dns.Msg, code int) {
-	response := new(dns.Msg)
-	response.SetRcode(request, code)
-
-	writeResponse(w, response)
-}
-
-func writeResponse(w dns.ResponseWriter, response *dns.Msg) {
-	if err := w.WriteMsg(response); err != nil {
-		slog.Error("Failed to write DNS response", "component", "dnsserver", "error", err)
-	}
 }

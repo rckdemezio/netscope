@@ -11,6 +11,7 @@ import (
 	"syscall"
 
 	"github.com/rckdemezio/netscope/internal/config"
+	"github.com/rckdemezio/netscope/internal/dnsevent"
 	"github.com/rckdemezio/netscope/internal/dnsserver"
 )
 
@@ -67,6 +68,7 @@ func main() {
 		cfg.DNS.Address(),
 		cfg.DNS.Upstream,
 		cfg.DNS.Timeout,
+		dnsevent.NewLogRecorder(logger),
 	); err != nil {
 		logger.Error("DNS server failed", "error", err)
 		os.Exit(1)
