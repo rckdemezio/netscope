@@ -5,7 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"log"
+	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
@@ -38,10 +38,22 @@ func main() {
 		return
 	}
 	if err != nil {
-		log.Fatalf("Invalid configuration: %v", err)
+		slog.Error("Invalid configuration", "error", err)
+		os.Exit(1)
 	}
 
-	printBanner(cfg)
+	logger := newLogger(cfg.Log)
+	slog.SetDefault(logger)
+	if cfg.Log.Format == "text" {
+		printBanner(cfg)
+	}
+	logger.Info("NetScope starting",
+		"version", version,
+		"environment", cfg.Environment,
+		"address", cfg.DNS.Address(),
+		"upstream", cfg.DNS.Upstream,
+		"timeout", cfg.DNS.Timeout.String(),
+	)
 
 	ctx, stop := signal.NotifyContext(
 		context.Background(),
@@ -56,8 +68,31 @@ func main() {
 		cfg.DNS.Upstream,
 		cfg.DNS.Timeout,
 	); err != nil {
-		log.Fatalf("DNS server failed: %v", err)
+		logger.Error("DNS server failed", "error", err)
+		os.Exit(1)
 	}
 
-	log.Println("NetScope stopped successfully")
+	logger.Info("NetScope stopped successfully")
+}
+
+func newLogger(cfg config.LogConfig) *slog.Logger {
+	level := slog.LevelInfo
+	switch cfg.Level {
+	case "debug":
+		level = slog.LevelDebug
+	case "warn":
+		level = slog.LevelWarn
+	case "error":
+		level = slog.LevelError
+	}
+
+	options := &slog.HandlerOptions{Level: level}
+	var handler slog.Handler
+	if cfg.Format == "json" {
+		handler = slog.NewJSONHandler(os.Stderr, options)
+	} else {
+		handler = slog.NewTextHandler(os.Stderr, options)
+	}
+
+	return slog.New(handler).With("app", appName)
 }

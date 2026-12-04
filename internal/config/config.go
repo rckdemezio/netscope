@@ -14,6 +14,12 @@ import (
 type Config struct {
 	Environment string
 	DNS         DNSConfig
+	Log         LogConfig
+}
+
+type LogConfig struct {
+	Level  string
+	Format string
 }
 
 type DNSConfig struct {
@@ -70,6 +76,18 @@ func load(args []string, lookup func(string) (string, bool)) (Config, error) {
 		"dns-timeout",
 		env("NETSCOPE_DNS_TIMEOUT", "5s"),
 		"DNS query timeout",
+	)
+
+	logLevel := flags.String(
+		"log-level",
+		env("NETSCOPE_LOG_LEVEL", "info"),
+		"Log level: debug, info, warn, error",
+	)
+
+	logFormat := flags.String(
+		"log-format",
+		env("NETSCOPE_LOG_FORMAT", "text"),
+		"Log format: text or json",
 	)
 
 	if err := flags.Parse(args); err != nil {
@@ -131,7 +149,20 @@ func load(args []string, lookup func(string) (string, bool)) (Config, error) {
 		)
 	}
 
+	level := strings.ToLower(strings.TrimSpace(*logLevel))
+	switch level {
+	case "debug", "info", "warn", "error":
+	default:
+		return Config{}, fmt.Errorf("log level must be debug, info, warn or error")
+	}
+
+	format := strings.ToLower(strings.TrimSpace(*logFormat))
+	if format != "text" && format != "json" {
+		return Config{}, fmt.Errorf("log format must be text or json")
+	}
+
 	return Config{
+		Log:         LogConfig{Level: level, Format: format},
 		Environment: *environment,
 		DNS: DNSConfig{
 			Host:     ip.String(),

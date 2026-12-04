@@ -3,7 +3,8 @@ package dnsserver
 import (
 	"context"
 	"fmt"
-	"log"
+	"log/slog"
+	"net"
 	"strings"
 	"time"
 
@@ -49,7 +50,7 @@ func ListenAndServe(ctx context.Context, address, upstream string, timeout time.
 		return err
 
 	case <-ctx.Done():
-		log.Println("Shutting down DNS servers...")
+		slog.Info("Shutting down DNS servers", "component", "dnsserver")
 		return nil
 	}
 }
@@ -68,10 +69,10 @@ func startServer(server *dns.Server) (chan error, error) {
 
 	select {
 	case <-ready:
-		log.Printf(
-			"DNS server listening on %s (%s)",
-			server.Addr,
-			server.Net,
+		slog.Info("DNS server listening",
+			"component", "dnsserver",
+			"address", server.Addr,
+			"protocol", server.Net,
 		)
 		return errors, nil
 
@@ -92,7 +93,7 @@ func stopServer(server *dns.Server, timeout time.Duration) {
 	defer cancel()
 
 	if err := server.ShutdownContext(ctx); err != nil {
-		log.Printf("DNS shutdown failed: %v", err)
+		slog.Error("DNS shutdown failed", "component", "dnsserver", "protocol", server.Net, "error", err)
 	}
 }
 
@@ -105,6 +106,7 @@ func handleQuery(
 	startedAt := time.Now()
 
 	if len(request.Question) != 1 {
+		slog.Warn("Malformed DNS query", "component", "dnsserver", "question_count", len(request.Question))
 		writeError(w, request, dns.RcodeFormatError)
 		return
 	}
@@ -115,11 +117,25 @@ func handleQuery(
 		question.Qtype == dns.TypeAXFR ||
 		question.Qtype == dns.TypeIXFR ||
 		request.IsTsig() != nil {
+		slog.Warn("Unsupported DNS query", "component", "dnsserver", "opcode", request.Opcode, "query_type_code", question.Qtype)
 		writeError(w, request, dns.RcodeRefused)
 		return
 	}
 
 	protocol := w.RemoteAddr().Network()
+	clientIP, _, err := net.SplitHostPort(w.RemoteAddr().String())
+	if err != nil {
+		clientIP = w.RemoteAddr().String()
+	}
+	logger := slog.With(
+		"component", "dnsserver",
+		"client_ip", clientIP,
+		"domain", question.Name,
+		"query_type", dns.TypeToString[question.Qtype],
+		"query_type_code", question.Qtype,
+		"protocol", protocol,
+		"upstream", upstream,
+	)
 
 	response, transport, err := forwardQuery(
 		request,
@@ -129,11 +145,11 @@ func handleQuery(
 	)
 
 	if err != nil {
-		log.Printf(
-			"client=%s domain=%q error=%q",
-			w.RemoteAddr(),
-			question.Name,
-			err.Error(),
+		logger.Warn("DNS forwarding failed",
+			"error", err,
+			"rcode", "SERVFAIL",
+			"upstream_protocol", transport,
+			"duration_ms", float64(time.Since(startedAt))/float64(time.Millisecond),
 		)
 
 		writeError(w, request, dns.RcodeServerFailure)
@@ -157,19 +173,18 @@ func handleQuery(
 		response.Compress = true
 	}
 
-	log.Printf(
-		"client=%s domain=%q type=%s protocol=%s upstream_protocol=%s status=%s latency=%s truncated=%t",
-		w.RemoteAddr(),
-		question.Name,
-		dns.TypeToString[question.Qtype],
-		protocol,
-		transport,
-		dns.RcodeToString[response.Rcode],
-		time.Since(startedAt),
-		response.Truncated,
-	)
+	if err := w.WriteMsg(response); err != nil {
+		logger.Error("Failed to write DNS response", "error", err)
+		return
+	}
 
-	writeResponse(w, response)
+	logger.Info("DNS query processed",
+		"upstream_protocol", transport,
+		"rcode", dns.RcodeToString[response.Rcode],
+		"rcode_code", response.Rcode,
+		"duration_ms", float64(time.Since(startedAt))/float64(time.Millisecond),
+		"truncated", response.Truncated,
+	)
 }
 
 func forwardQuery(
@@ -204,9 +219,10 @@ func forwardQuery(
 	}
 
 	if transport == "udp" && response.Truncated {
-		log.Printf(
-			"domain=%q falling back to TCP",
-			query.Question[0].Name,
+		slog.Debug("DNS upstream fallback to TCP",
+			"component", "dnsserver",
+			"domain", query.Question[0].Name,
+			"upstream", upstream,
 		)
 
 		transport = "tcp"
@@ -261,6 +277,6 @@ func writeError(w dns.ResponseWriter, request *dns.Msg, code int) {
 
 func writeResponse(w dns.ResponseWriter, response *dns.Msg) {
 	if err := w.WriteMsg(response); err != nil {
-		log.Printf("Failed to write DNS response: %v", err)
+		slog.Error("Failed to write DNS response", "component", "dnsserver", "error", err)
 	}
 }

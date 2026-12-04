@@ -16,6 +16,7 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	want := Config{
 		Environment: "development",
+		Log:         LogConfig{Level: "info", Format: "text"},
 		DNS:         DNSConfig{Host: "127.0.0.1", Port: 1053, Upstream: "1.1.1.1:53", Timeout: 5 * time.Second},
 	}
 	if cfg != want {
@@ -26,6 +27,8 @@ func TestLoadDefaults(t *testing.T) {
 func TestLoadPrecedence(t *testing.T) {
 	env := map[string]string{
 		"NETSCOPE_ENV":          "production",
+		"NETSCOPE_LOG_LEVEL":    "warn",
+		"NETSCOPE_LOG_FORMAT":   "json",
 		"NETSCOPE_DNS_HOST":     "::1",
 		"NETSCOPE_DNS_PORT":     "2053",
 		"NETSCOPE_DNS_UPSTREAM": "9.9.9.9:53",
@@ -36,7 +39,7 @@ func TestLoadPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := Config{Environment: "production", DNS: DNSConfig{Host: "::1", Port: 5353, Upstream: "9.9.9.9:53", Timeout: 8 * time.Second}}
+	want := Config{Environment: "production", Log: LogConfig{Level: "warn", Format: "json"}, DNS: DNSConfig{Host: "::1", Port: 5353, Upstream: "9.9.9.9:53", Timeout: 8 * time.Second}}
 	if cfg != want {
 		t.Fatalf("got %+v, want %+v", cfg, want)
 	}
@@ -49,6 +52,7 @@ func TestLoadInvalid(t *testing.T) {
 		"--dns-upstream=invalid", "--dns-upstream=127.0.0.1:1053", "--dns-upstream=0.0.0.0:53", "--dns-upstream=224.0.0.1:53", "--dns-upstream=1.1.1.1:0",
 		"--dns-timeout=0s", "--dns-timeout=-1s", "--dns-timeout=31s", "--dns-timeout=abc",
 		"--env=", "unexpected", "--unknown",
+		"--log-level=trace", "--log-format=xml", "--log-level=", "--log-format=",
 	} {
 		t.Run(arg, func(t *testing.T) {
 			if _, err := load([]string{arg}, noEnv); err == nil {
@@ -90,5 +94,25 @@ func TestAddressIPv6(t *testing.T) {
 func TestLoadHelp(t *testing.T) {
 	if _, err := load([]string{"--help"}, noEnv); !errors.Is(err, flag.ErrHelp) {
 		t.Fatalf("expected flag.ErrHelp, got %v", err)
+	}
+}
+
+func TestLoggingOverrides(t *testing.T) {
+	lookup := func(key string) (string, bool) {
+		switch key {
+		case "NETSCOPE_LOG_LEVEL":
+			return "invalid", true
+		case "NETSCOPE_LOG_FORMAT":
+			return "json", true
+		default:
+			return "", false
+		}
+	}
+	cfg, err := load([]string{"--log-level=DEBUG", "--log-format=text"}, lookup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Log != (LogConfig{Level: "debug", Format: "text"}) {
+		t.Fatalf("unexpected logging config: %+v", cfg.Log)
 	}
 }
