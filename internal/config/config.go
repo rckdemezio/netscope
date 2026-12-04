@@ -23,10 +23,11 @@ type LogConfig struct {
 }
 
 type DNSConfig struct {
-	Host     string
-	Port     int
-	Upstream string
-	Timeout  time.Duration
+	Host          string
+	Port          int
+	Upstream      string
+	Timeout       time.Duration
+	MaxConcurrent int
 }
 
 func (c DNSConfig) Address() string {
@@ -76,6 +77,12 @@ func load(args []string, lookup func(string) (string, bool)) (Config, error) {
 		"dns-timeout",
 		env("NETSCOPE_DNS_TIMEOUT", "5s"),
 		"DNS query timeout",
+	)
+
+	maxConcurrent := flags.String(
+		"dns-max-concurrent",
+		env("NETSCOPE_DNS_MAX_CONCURRENT", "128"),
+		"Maximum simultaneous DNS forwarding operations (1-4096)",
 	)
 
 	logLevel := flags.String(
@@ -149,6 +156,11 @@ func load(args []string, lookup func(string) (string, bool)) (Config, error) {
 		)
 	}
 
+	concurrent, err := strconv.Atoi(*maxConcurrent)
+	if err != nil || concurrent < 1 || concurrent > 4096 {
+		return Config{}, fmt.Errorf("DNS maximum concurrency must be between 1 and 4096")
+	}
+
 	level := strings.ToLower(strings.TrimSpace(*logLevel))
 	switch level {
 	case "debug", "info", "warn", "error":
@@ -165,10 +177,11 @@ func load(args []string, lookup func(string) (string, bool)) (Config, error) {
 		Log:         LogConfig{Level: level, Format: format},
 		Environment: *environment,
 		DNS: DNSConfig{
-			Host:     ip.String(),
-			Port:     portNumber,
-			Upstream: upstreamAddr.String(),
-			Timeout:  duration,
+			Host:          ip.String(),
+			Port:          portNumber,
+			Upstream:      upstreamAddr.String(),
+			Timeout:       duration,
+			MaxConcurrent: concurrent,
 		},
 	}, nil
 }

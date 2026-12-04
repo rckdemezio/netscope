@@ -14,6 +14,7 @@ const (
 	Malformed     Outcome = "malformed"
 	Refused       Outcome = "refused"
 	ForwardFailed Outcome = "forward_failed"
+	Overloaded    Outcome = "overloaded"
 )
 
 // Event describes one handled DNS request and its attempted response.
@@ -65,6 +66,8 @@ func (r *LogRecorder) Record(event Event) {
 		level, message = slog.LevelWarn, "Unsupported DNS query"
 	case ForwardFailed:
 		level, message = slog.LevelWarn, "DNS forwarding failed"
+	case Overloaded:
+		level, message = slog.LevelWarn, "DNS concurrency limit reached"
 	}
 	if event.WriteError != "" {
 		level, message = slog.LevelError, "Failed to write DNS response"

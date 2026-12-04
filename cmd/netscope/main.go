@@ -54,6 +54,7 @@ func main() {
 		"address", cfg.DNS.Address(),
 		"upstream", cfg.DNS.Upstream,
 		"timeout", cfg.DNS.Timeout.String(),
+		"max_concurrent", cfg.DNS.MaxConcurrent,
 	)
 
 	ctx, stop := signal.NotifyContext(
@@ -68,6 +69,7 @@ func main() {
 		cfg.DNS.Address(),
 		cfg.DNS.Upstream,
 		cfg.DNS.Timeout,
+		cfg.DNS.MaxConcurrent,
 		dnsevent.NewLogRecorder(logger),
 	); err != nil {
 		logger.Error("DNS server failed", "error", err)

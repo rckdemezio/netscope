@@ -49,7 +49,7 @@ func TestRejectedQueryEvents(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			recorder := &eventRecorder{}
 			writer := &eventWriter{err: tt.writeErr}
-			handleQuery(writer, tt.query, "127.0.0.1:53", time.Second, recorder)
+			handleQuery(writer, tt.query, "127.0.0.1:53", time.Second, recorder, make(chan struct{}, 1))
 
 			if len(recorder.events) != 1 {
 				t.Fatalf("got %d events, want 1", len(recorder.events))

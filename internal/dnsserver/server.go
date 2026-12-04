@@ -2,6 +2,7 @@ package dnsserver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -14,61 +15,108 @@ import (
 
 const maxUDPSize = 1232
 
-func ListenAndServe(ctx context.Context, address, upstream string, timeout time.Duration, recorder dnsevent.Recorder) error {
+// ListenAndServe binds both transports before accepting requests.
+func ListenAndServe(ctx context.Context, address, upstream string, timeout time.Duration, maxConcurrent int, recorder dnsevent.Recorder) (result error) {
 	if recorder == nil {
 		return fmt.Errorf("DNS event recorder is required")
 	}
+	if timeout <= 0 || maxConcurrent < 1 || maxConcurrent > 4096 {
+		return fmt.Errorf("invalid DNS timeout or concurrency limit")
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+
+	slots := make(chan struct{}, maxConcurrent)
 	handler := dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
-		handleQuery(w, r, upstream, timeout, recorder)
+		handleQuery(w, r, upstream, timeout, recorder, slots)
 	})
-	udpServer := &dns.Server{
-		Addr:    address,
-		Net:     "udp",
-		UDPSize: 4096,
-		Handler: handler,
-	}
 
-	tcpServer := &dns.Server{
-		Addr:    address,
-		Net:     "tcp",
-		Handler: handler,
-	}
-
-	udpErrors, err := startServer(udpServer)
+	udpServer, tcpServer, err := bindServers(address, handler)
 	if err != nil {
 		return err
 	}
-	defer stopServer(udpServer, timeout)
+	defer udpServer.PacketConn.Close()
+	defer tcpServer.Listener.Close()
 
-	tcpErrors, err := startServer(tcpServer)
+	var running []*runningServer
+	defer func() {
+		if len(running) == 0 {
+			return
+		}
+		slog.Info("Shutting down DNS servers", "component", "dnsserver")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout+3*time.Second)
+		defer cancel()
+		result = errors.Join(result, shutdownServers(shutdownCtx, running...))
+	}()
+
+	udp, err := startServer(udpServer)
 	if err != nil {
 		return err
 	}
-	defer stopServer(tcpServer, timeout)
+	running = append(running, udp)
+	tcp, err := startServer(tcpServer)
+	if err != nil {
+		return err
+	}
+	running = append(running, tcp)
 
 	select {
-	case err := <-udpErrors:
-		return err
-
-	case err := <-tcpErrors:
-		return err
-
+	case <-udp.done:
+		return udp.unexpectedExit()
+	case <-tcp.done:
+		return tcp.unexpectedExit()
 	case <-ctx.Done():
-		slog.Info("Shutting down DNS servers", "component", "dnsserver")
 		return nil
 	}
 }
 
-func startServer(server *dns.Server) (chan error, error) {
-	ready := make(chan struct{})
-	errors := make(chan error, 1)
-
-	server.NotifyStartedFunc = func() {
-		close(ready)
+func bindServers(address string, handler dns.Handler) (*dns.Server, *dns.Server, error) {
+	listener, err := net.Listen("tcp", address)
+	if err != nil {
+		return nil, nil, fmt.Errorf("bind TCP DNS listener: %w", err)
 	}
 
+	// Using the bound TCP address also supports port zero in tests.
+	bound := listener.Addr().String()
+	packet, err := net.ListenPacket("udp", bound)
+	if err != nil {
+		_ = listener.Close()
+		return nil, nil, fmt.Errorf("bind UDP DNS listener: %w", err)
+	}
+
+	udp := &dns.Server{
+		Addr: bound, Net: "udp", PacketConn: packet,
+		UDPSize: 4096, Handler: handler,
+	}
+	tcp := &dns.Server{
+		Addr: bound, Net: "tcp", Listener: listener,
+		Handler: handler,
+	}
+	return udp, tcp, nil
+}
+
+type runningServer struct {
+	server *dns.Server
+	done   chan struct{}
+	err    error // Read only after done is closed.
+}
+
+func (r *runningServer) unexpectedExit() error {
+	if r.err != nil {
+		return fmt.Errorf("%s DNS server stopped: %w", r.server.Net, r.err)
+	}
+	return fmt.Errorf("%s DNS server stopped unexpectedly", r.server.Net)
+}
+
+func startServer(server *dns.Server) (*runningServer, error) {
+	ready := make(chan struct{})
+	running := &runningServer{server: server, done: make(chan struct{})}
+	server.NotifyStartedFunc = func() { close(ready) }
+
 	go func() {
-		errors <- server.ListenAndServe()
+		running.err = server.ActivateAndServe()
+		close(running.done)
 	}()
 
 	select {
@@ -78,27 +126,47 @@ func startServer(server *dns.Server) (chan error, error) {
 			"address", server.Addr,
 			"protocol", server.Net,
 		)
-		return errors, nil
-
-	case err := <-errors:
-		return nil, fmt.Errorf(
-			"failed to start %s server: %w",
-			server.Net,
-			err,
-		)
+		return running, nil
+	case <-running.done:
+		return nil, running.unexpectedExit()
 	}
 }
 
-func stopServer(server *dns.Server, timeout time.Duration) {
-	ctx, cancel := context.WithTimeout(
-		context.Background(),
-		timeout+time.Second,
-	)
-	defer cancel()
+// Stop both transports concurrently under one shared deadline.
+func shutdownServers(ctx context.Context, servers ...*runningServer) error {
+	results := make(chan error, len(servers))
+	for _, running := range servers {
+		go func(r *runningServer) {
+			select {
+			case <-r.done:
+				results <- r.err
+				return
+			default:
+			}
 
-	if err := server.ShutdownContext(ctx); err != nil {
-		slog.Error("DNS shutdown failed", "component", "dnsserver", "protocol", server.Net, "error", err)
+			if err := r.server.ShutdownContext(ctx); err != nil {
+				results <- fmt.Errorf("shutdown %s DNS server: %w", r.server.Net, err)
+				return
+			}
+			select {
+			case <-r.done:
+				results <- r.err
+			case <-ctx.Done():
+				results <- fmt.Errorf("wait for %s DNS server: %w", r.server.Net, ctx.Err())
+			}
+		}(running)
 	}
+
+	var result error
+	for range servers {
+		select {
+		case err := <-results:
+			result = errors.Join(result, err)
+		case <-ctx.Done():
+			return errors.Join(result, ctx.Err())
+		}
+	}
+	return result
 }
 
 func handleQuery(
@@ -107,6 +175,7 @@ func handleQuery(
 	upstream string,
 	timeout time.Duration,
 	recorder dnsevent.Recorder,
+	slots chan struct{},
 ) {
 	startedAt := time.Now()
 	clientIP, _, err := net.SplitHostPort(w.RemoteAddr().String())
@@ -147,6 +216,16 @@ func handleQuery(
 		request.IsTsig() != nil {
 		event.Outcome = dnsevent.Refused
 		sendResponse(w, errorResponse(request, dns.RcodeRefused), &event)
+		return
+	}
+
+	// Refuse excess forwarding work immediately rather than queueing requests.
+	select {
+	case slots <- struct{}{}:
+		defer func() { <-slots }()
+	default:
+		event.Outcome = dnsevent.Overloaded
+		sendResponse(w, errorResponse(request, dns.RcodeServerFailure), &event)
 		return
 	}
 
