@@ -10,16 +10,12 @@ import (
 	"github.com/miekg/dns"
 )
 
-const (
-	queryTimeout = 5 * time.Second
-	maxUDPSize   = 1232
-)
+const maxUDPSize = 1232
 
-func ListenAndServe(ctx context.Context, address, upstream string) error {
+func ListenAndServe(ctx context.Context, address, upstream string, timeout time.Duration) error {
 	handler := dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
-		handleQuery(w, r, upstream)
+		handleQuery(w, r, upstream, timeout)
 	})
-
 	udpServer := &dns.Server{
 		Addr:    address,
 		Net:     "udp",
@@ -37,13 +33,13 @@ func ListenAndServe(ctx context.Context, address, upstream string) error {
 	if err != nil {
 		return err
 	}
-	defer stopServer(udpServer)
+	defer stopServer(udpServer, timeout)
 
 	tcpErrors, err := startServer(tcpServer)
 	if err != nil {
 		return err
 	}
-	defer stopServer(tcpServer)
+	defer stopServer(tcpServer, timeout)
 
 	select {
 	case err := <-udpErrors:
@@ -88,10 +84,10 @@ func startServer(server *dns.Server) (chan error, error) {
 	}
 }
 
-func stopServer(server *dns.Server) {
+func stopServer(server *dns.Server, timeout time.Duration) {
 	ctx, cancel := context.WithTimeout(
 		context.Background(),
-		6*time.Second,
+		timeout+time.Second,
 	)
 	defer cancel()
 
@@ -100,7 +96,12 @@ func stopServer(server *dns.Server) {
 	}
 }
 
-func handleQuery(w dns.ResponseWriter, request *dns.Msg, upstream string) {
+func handleQuery(
+	w dns.ResponseWriter,
+	request *dns.Msg,
+	upstream string,
+	timeout time.Duration,
+) {
 	startedAt := time.Now()
 
 	if len(request.Question) != 1 {
@@ -124,6 +125,7 @@ func handleQuery(w dns.ResponseWriter, request *dns.Msg, upstream string) {
 		request,
 		upstream,
 		protocol,
+		timeout,
 	)
 
 	if err != nil {
@@ -170,7 +172,11 @@ func handleQuery(w dns.ResponseWriter, request *dns.Msg, upstream string) {
 	writeResponse(w, response)
 }
 
-func forwardQuery(request *dns.Msg, upstream, protocol string) (*dns.Msg, string, error) {
+func forwardQuery(
+	request *dns.Msg,
+	upstream, protocol string,
+	timeout time.Duration,
+) (*dns.Msg, string, error) {
 	ctx, cancel := context.WithTimeout(
 		context.Background(),
 		queryTimeout,
