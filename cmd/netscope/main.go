@@ -1,8 +1,14 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
+	"net"
+	"os"
+	"os/signal"
+	"strconv"
+	"syscall"
 
 	"github.com/rckdemezio/netscope/internal/dnsserver"
 )
@@ -31,9 +37,21 @@ func main() {
 
 	printBanner(appName, appHost, appPort, appStatus)
 
-	address := fmt.Sprintf("%s:%d", appHost, appPort)
+	address := net.JoinHostPort(
+		appHost,
+		strconv.Itoa(appPort),
+	)
 
-	if err := dnsserver.ListenAndServe(address, upstream); err != nil {
+	ctx, stop := signal.NotifyContext(
+		context.Background(),
+		os.Interrupt,
+		syscall.SIGTERM,
+	)
+	defer stop()
+
+	if err := dnsserver.ListenAndServe(ctx, address, upstream); err != nil {
 		log.Fatalf("DNS server failed: %v", err)
 	}
+
+	log.Println("NetScope stopped successfully")
 }
